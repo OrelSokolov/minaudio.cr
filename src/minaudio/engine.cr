@@ -16,21 +16,39 @@ module MinAudio
   class Engine
     @buf : Bytes
     @ctx : Pointer(Void)? # backend-pinned context (nil = default init)
+    @dev : Bytes? = nil   # engine-owned device (alarm-lane init)
     @closed : Bool = false
     @sounds = [] of Sound
     @groups = [] of SoundGroup
 
     # `backends` pins the backend list (LibMinAudio::BACKEND_* — e.g.
     # [BACKEND_OPENSL] to bypass AAudio on a vendor build that refuses
-    # it). Nil = miniaudio's default priority order.
-    def initialize(backends : Array(Int32)? = nil)
+    # it). Nil = miniaudio's default priority order. `android_stream`:
+    # 0 = miniaudio defaults (MEDIA lane), 1 = the alarm lane
+    # (STREAM_ALARM / USAGE_ALARM, single backend from `backends`): the
+    # playback device is opened by ext with the alarm lane pinned (the
+    # fields live on the device config) and handed to the engine —
+    # see ext/miniaudio.c.
+    def initialize(backends : Array(Int32)? = nil,
+                   android_stream : Int32 = 0)
+      if android_stream == 1 && backends && backends.size == 1
+        @buf = Bytes.new(LibMinAudio.sizeof_engine)
+        @dev = Bytes.new(LibMinAudio.sizeof_device)
+        ctx = Pointer(Void).null
+        MinAudio.check(
+          LibMinAudio.engine_init_alarm(backends[0], @dev.not_nil!.to_unsafe,
+            pointerof(ctx), @buf.to_unsafe.as(Void*)),
+          "engine init (alarm stream, backend #{backends[0]})")
+        @ctx = ctx
+        return
+      end
       @buf = Bytes.new(LibMinAudio.sizeof_engine)
       if backends
         unless backends.empty?
           ctx = Pointer(Void).null
           MinAudio.check(
             LibMinAudio.context_create(backends.to_unsafe,
-              backends.size, pointerof(ctx)),
+              backends.size, android_stream, pointerof(ctx)),
             "context init (backends: #{backends.inspect})")
           @ctx = ctx
           begin
@@ -149,6 +167,12 @@ module MinAudio
       @sounds.each(&.close)
       @groups.each(&.close)
       LibMinAudio.engine_uninit(to_unsafe)
+      # The engine-owned device (alarm-lane init) dies between the
+      # engine and its context — ma_device references the context.
+      if (d = @dev)
+        LibMinAudio.device_uninit(d.to_unsafe.as(Void*))
+        @dev = nil
+      end
       if (ctx = @ctx)
         LibMinAudio.context_free(ctx)
         @ctx = nil

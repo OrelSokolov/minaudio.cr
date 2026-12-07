@@ -1,5 +1,4 @@
-/lib/
-ext/*.o
-/.crystal-cache/
-/doc/
-/shard.lock
+lib/
+*.o
+*.o.tmp
+*.lib

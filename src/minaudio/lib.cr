@@ -5,7 +5,7 @@
 # helpers. Value-struct returns (configs) are avoided via the f32 decoder
 # helpers. Signatures below were checked against the vendored header.
 
-@[Link("miniaudio")]
+@[Link("minaudio")]
 {% if flag?(:darwin) %}
   # miniaudio's CoreAudio backend (link order: the archive resolves these).
   @[Link(framework: "CoreAudio")]
@@ -56,11 +56,20 @@ lib LibMinAudio
   # Backend-pinned engine init (see ext): context created with an
   # explicit backend list, engine attached to it. The context outlives
   # the engine — free with context_free AFTER engine_uninit.
+  # android_stream: 0 = default backend/device init, 1 = the alarm
+  # lane (STREAM_ALARM / USAGE_ALARM — see ext/miniaudio.c): the
+  # device is opened by ext and must be uninit'd (device_uninit)
+  # between engine_uninit and context_free.
   fun context_create = minaudio_context_create(
-    backends : Int32*, count : Int32, out_ctx : Void**
+    backends : Int32*, count : Int32, android_stream : Int32, out_ctx : Void**
   ) : Int32
   fun context_free = minaudio_context_free(ctx : Void*) : Void
   fun engine_init_ctx = minaudio_engine_init_ctx(ctx : Void*, engine : Void*) : Int32
+  fun sizeof_device = minaudio_sizeof_device : SizeT
+  fun engine_init_alarm = minaudio_engine_init_alarm(
+    backend : Int32, dev : Void*, out_ctx : Void**, engine : Void*
+  ) : Int32
+  fun device_uninit = minaudio_device_uninit(dev : Void*) : Void
 
   # ---- ext capture helpers (see ext/miniaudio.c) ----------------------
   # Opaque per-device capture state: the device runs with a data callback
@@ -143,6 +152,11 @@ lib LibMinAudio
 
   # ma_backend enum (priority order; see the header's "Backend enums
   # must be in priority order" block).
+  # Values follow the ma_backend enum of THIS vendored header
+  # (vendor/miniaudio.h, 0.11.22 — wasapi..jack, aaudio=10, opensl=11),
+  # NOT upstream's ordering (upstream has opensl=10, aaudio=11; with
+  # those numbers "aaudio" selected ma_backend_jack and OpenSL was
+  # never tried — ma_context_init failed on real devices).
   BACKEND_WASAPI     =  0
   BACKEND_DSOUND     =  1
   BACKEND_WINMM      =  2
@@ -152,8 +166,9 @@ lib LibMinAudio
   BACKEND_OSS        =  6
   BACKEND_PULSEAUDIO =  7
   BACKEND_ALSA       =  8
-  BACKEND_AAUDIO     =  9
-  BACKEND_OPENSL     = 10
+  BACKEND_JACK       =  9
+  BACKEND_AAUDIO     =  10
+  BACKEND_OPENSL     =  11
 
   # ---- ma_engine ------------------------------------------------------
   # config is NULL for defaults (no custom config binding yet).

@@ -16217,6 +16217,20 @@ static ma_result ma_thread_create__posix(ma_thread* pThread, ma_thread_priority 
             int priorityMax = sched_get_priority_max(scheduler);
             int priorityStep = (priorityMax - priorityMin) / 7;  /* 7 = number of priorities supported by miniaudio. */
 
+            /* Vivo/OriginOS freezer: политика вызывающего треда может
+             * нести SCHED_RESET_ON_FORK — sched_get_priority_min/max на
+             * ней возвращают -1, priorityStep мусорный, и после клампа
+             * в sched_param уходит приоритет -1. pthread_create тогда
+             * валится с EINVAL ("sched_setscheduler(0, {-1}) call
+             * failed") и оба аудио-бэкенда отказывают, пока приложение
+             * снова не станет активным. Приоритет здесь best-effort —
+             * нерабочую политику пропускаем целиком (дефолтные атрибуты
+             * attr, наследование планировщика создающего треда). */
+            if (priorityMin == -1 || priorityMax == -1) {
+                scheduler = -1;
+            }
+
+            if (scheduler != -1) {
             struct sched_param sched;
             if (pthread_attr_getschedparam(&attr, &sched) == 0) {
                 if (priority == ma_thread_priority_idle) {
@@ -16251,6 +16265,7 @@ static ma_result ma_thread_create__posix(ma_thread* pThread, ma_thread_priority 
                     #endif
                 }
             }
+            }
         }
     }
 #else
@@ -16267,6 +16282,14 @@ static ma_result ma_thread_create__posix(ma_thread* pThread, ma_thread_priority 
     }
 
     if (result != 0) {
+        #if defined(MA_ANDROID) && defined(MA_DEBUG_OUTPUT)
+        /* Точная причина отказа (EAGAIN/EINVAL/...) — иначе наружу
+         * уходит только слабо-маппированный ma_result. В release-сборке
+         * <android/log.h> не подключён (MA_DEBUG_OUTPUT), а bionic и так
+         * пишет libc-warning при отказе sched-атрибутов. */
+        __android_log_print(ANDROID_LOG_ERROR, MA_ANDROID_LOG_TAG,
+            "pthread_create failed: rc=%d (%s)", result, strerror(result));
+        #endif
         return ma_result_from_errno(result);
     }
 

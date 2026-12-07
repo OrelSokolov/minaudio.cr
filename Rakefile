@@ -63,7 +63,13 @@ task "build:android" do
   abort "no Android NDK found (set ANDROID_NDK)" unless ndk && Dir.exist?(ndk)
   pre = RUBY_PLATFORM.include?("darwin") ? "darwin-x86_64" : "linux-x86_64"
   cc = File.join(ndk, "toolchains", "llvm", "prebuilt", pre, "bin", "clang")
+  # MA_NO_RUNTIME_LINKING: miniaudio otherwise dlopen-ит libOpenSLES.so /
+  # libaaudio.so на устройстве, и на части вендорских прошивок (vivo и
+  # т.п.) этот dlopen из процесса приложения режется — ma_context_init
+  # падает "context init" для обоих бэкендов. Прямые символы уже есть:
+  # @[Link] в lib.cr тянет -lOpenSLES/-laaudio в каждый APK.
   sh "#{cc} --target=aarch64-linux-android#{api} -O2 -fPIC " \
+     "-DMA_NO_RUNTIME_LINKING " \
      "-c ext/miniaudio.c -o #{ANDROID_OBJ}"
   puts "android object: #{ANDROID_OBJ} (pass to build_apk.sh as an extra .o)"
 end

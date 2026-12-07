@@ -29,5 +29,5 @@ require "./minaudio/capture"
 require "./minaudio/playback_ring"
 
 module MinAudio
-  VERSION = "0.3.0"
+  VERSION = "0.3.1"
 end

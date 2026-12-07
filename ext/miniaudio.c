@@ -24,6 +24,45 @@
 #include <stddef.h>
 #include <string.h>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+
+/* Внутренний лог miniaudio (dlerror при dlopen бэкенда, неудачи
+ * job-треда/sem_init, трейсы init бэкендов) пишет в свой in-memory
+ * ma_log — без колбэка он теряется, наружу выходит только голый
+ * ma_result. На Android постим его в logcat: тег "minaudio", INFO
+ * покрывает и DEBUG-трейсы init. Лог статический — переживает
+ * контексты (ma_context его не владеет, только хранит указатель). */
+static void minaudio_android_log(void* pUserData, ma_uint32 level, const char* message) {
+    int prio = (level >= MA_LOG_LEVEL_ERROR) ? ANDROID_LOG_ERROR
+             : (level >= MA_LOG_LEVEL_WARNING) ? ANDROID_LOG_WARN
+             : ANDROID_LOG_INFO;
+    (void)pUserData;
+    __android_log_print(prio, "minaudio", "%s", message);
+}
+
+static ma_log minaudio_android_ma_log;
+
+static ma_log* minaudio_android_log_setup(void) {
+    if (ma_log_init(NULL, &minaudio_android_ma_log) == MA_SUCCESS) {
+        ma_log_register_callback(&minaudio_android_ma_log,
+            ma_log_callback_init(minaudio_android_log, NULL));
+        return &minaudio_android_ma_log;
+    }
+    return NULL;
+}
+#else
+static ma_log* minaudio_android_log_setup(void) { return NULL; }
+#endif
+
+/* Диагностика отказов инициализации (см. вызовы ниже): на Android — в
+ * logcat, вне его — no-op (проверялось десктопной сборкой). */
+#if defined(__ANDROID__)
+#define MINAUDIO_DIAG(...) __android_log_print(ANDROID_LOG_ERROR, "minaudio", __VA_ARGS__)
+#else
+#define MINAUDIO_DIAG(...) do {} while (0)
+#endif
+
 size_t minaudio_sizeof_engine(void)      { return sizeof(ma_engine); }
 size_t minaudio_sizeof_sound(void)       { return sizeof(ma_sound); }
 size_t minaudio_sizeof_decoder(void)     { return sizeof(ma_decoder); }
@@ -62,16 +101,77 @@ ma_result minaudio_decoder_init_file_f32(const char* path, ma_uint32 channels,
  * by minaudio_context_free AFTER ma_engine_uninit.
  */
 ma_result minaudio_context_create(const int* backends, int count,
-                                  ma_context** out) {
+                                  int android_stream, ma_context** out) {
     ma_backend bs[8];
     int n = (count > 8) ? 8 : count;
     for (int i = 0; i < n; i++) bs[i] = (ma_backend)backends[i];
     ma_context* c = (ma_context*)malloc(sizeof(ma_context));
     if (!c) return MA_OUT_OF_MEMORY;
-    ma_result r = ma_context_init(n > 0 ? bs : NULL, (ma_uint32)n, NULL, c);
-    if (r != MA_SUCCESS) { free(c); return r; }
+    ma_context_config cfg = ma_context_config_init();
+    cfg.pLog = minaudio_android_log_setup();
+    ma_result r = ma_context_init(n > 0 ? bs : NULL, (ma_uint32)n, &cfg, c);
+    if (r != MA_SUCCESS) {
+        MINAUDIO_DIAG("DIAG context_create failed: r=%d backends[0]=%d", r,
+            n > 0 ? backends[0] : -1);
+        free(c);
+        return r;
+    }
     *out = c;
     return MA_SUCCESS;
+}
+
+size_t minaudio_sizeof_device(void) { return sizeof(ma_device); }
+
+/* ---- Alarm-lane engine init (Android) ---------------------------------
+ * opensl.streamType / aaudio.usage live on the DEVICE config in this
+ * miniaudio, and ma_engine_init opens its own device from defaults we
+ * cannot reach — so the wake-and-ring path opens the playback device
+ * HERE (STREAM_ALARM / USAGE_ALARM: OEM background-audio policy
+ * targets the MEDIA lane) and hands it to the engine via
+ * ma_engine_config.pDevice. The context is heap-allocated like the
+ * backend-pinned path; the DEVICE is init'd into caller memory and
+ * must be uninit'd (minaudio_device_uninit) between engine_uninit and
+ * context_free.
+ */
+ma_result minaudio_engine_init_alarm(int backend, void* dev,
+                                     ma_context** out_ctx, ma_engine* eng) {
+    ma_context* c = (ma_context*)malloc(sizeof(ma_context));
+    if (!c) return MA_OUT_OF_MEMORY;
+    ma_backend b = (ma_backend)backend;
+    ma_context_config ccfg = ma_context_config_init();
+    ccfg.pLog = minaudio_android_log_setup();
+    ma_result r = ma_context_init(&b, 1, &ccfg, c);
+    if (r != MA_SUCCESS) { free(c); return r; }
+    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.format = ma_format_f32;
+    cfg.playback.channels = 2;
+    cfg.sampleRate = 48000;
+    cfg.opensl.streamType = ma_opensl_stream_type_alarm;
+    cfg.aaudio.usage = ma_aaudio_usage_alarm;
+    r = ma_device_init(c, &cfg, (ma_device*)dev);
+    if (r != MA_SUCCESS) {
+        MINAUDIO_DIAG("DIAG engine_init_alarm: device_init failed r=%d", r);
+        ma_context_uninit(c);
+        free(c);
+        return r;
+    }
+    ma_engine_config ecfg = ma_engine_config_init();
+    ecfg.pContext = c;
+    ecfg.pDevice = (ma_device*)dev;
+    r = ma_engine_init(&ecfg, eng);
+    if (r != MA_SUCCESS) {
+        MINAUDIO_DIAG("DIAG engine_init_alarm: engine_init failed r=%d", r);
+        ma_device_uninit((ma_device*)dev);
+        ma_context_uninit(c);
+        free(c);
+        return r;
+    }
+    *out_ctx = c;
+    return MA_SUCCESS;
+}
+
+void minaudio_device_uninit(void* dev) {
+    if (dev) ma_device_uninit((ma_device*)dev);
 }
 
 void minaudio_context_free(ma_context* c) {
@@ -81,7 +181,11 @@ void minaudio_context_free(ma_context* c) {
 ma_result minaudio_engine_init_ctx(ma_context* ctx, ma_engine* engine) {
     ma_engine_config cfg = ma_engine_config_init();
     cfg.pContext = ctx;
-    return ma_engine_init(&cfg, engine);
+    ma_result r = ma_engine_init(&cfg, engine);
+    if (r != MA_SUCCESS) {
+        MINAUDIO_DIAG("DIAG engine_init_ctx failed: r=%d", r);
+    }
+    return r;
 }
 
 /* ma_decoder_get_data_format needs five out-params; channels/rate are all
@@ -172,7 +276,7 @@ void* minaudio_capture_new(const unsigned char* device_id, int rate,
 
     ma_result r;
     if (backends && count > 0) {
-        r = minaudio_context_create(backends, count, &c->ctx);
+        r = minaudio_context_create(backends, count, 0, &c->ctx);
         if (r == MA_SUCCESS)
             r = ma_device_init(c->ctx, &cfg, &c->dev);
     } else {
@@ -427,7 +531,7 @@ void* minaudio_ring_new(int rate, int channels, int ring_frames,
 
     ma_result r;
     if (backends && count > 0) {
-        r = minaudio_context_create(backends, count, &c->ctx);
+        r = minaudio_context_create(backends, count, 0, &c->ctx);
         if (r == MA_SUCCESS)
             r = ma_device_init(c->ctx, &cfg, &c->dev);
     } else {
@@ -586,7 +690,7 @@ void* minaudio_pring_new(int rate, int channels, int ring_frames,
 
     ma_result r;
     if (backends && count > 0) {
-        r = minaudio_context_create(backends, count, &c->ctx);
+        r = minaudio_context_create(backends, count, 0, &c->ctx);
         if (r == MA_SUCCESS)
             r = ma_device_init(c->ctx, &cfg, &c->dev);
     } else {
